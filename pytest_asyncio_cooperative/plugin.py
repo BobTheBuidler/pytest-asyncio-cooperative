@@ -3,6 +3,7 @@ import collections.abc
 import inspect
 import threading
 import time
+from collections import deque
 from sys import version_info as sys_version_info
 
 import pytest
@@ -122,103 +123,122 @@ def item_to_task(item):
         return test_wrapper(item)
 
 
-def get_coro(task):
-    if sys_version_info >= (3, 8):
-        return task.get_coro()
-    else:
-        return task._coro
-
-
-def cancel_task(task, now, item):
+def cancel_task(task, elapsed):
     if sys_version_info >= (3, 9):
-        msg = "Test took too long ({:.2f} s)".format(now - item.enqueue_time)
+        msg = "Test took too long ({:.2f} s)".format(elapsed)
         task.cancel(msg=msg)
     else:
         task.cancel()
 
 
-def wrap_in_sync(item, result):
-    def outer():
-        def sync_wrapper():
-            new_task = item_to_task(item)
+class _TestResult:
+    """Transfer ownership from an async task to synchronous pytest reporting."""
 
-            # We use a new thread because we can't block for an async function
-            # in the same thread as the current running event loop, nor
-            # we can nest event loops
-            result = None
+    def __init__(self, item, task):
+        self.item = item
+        self.task = task
+        self.exception = None
 
-            def run_in_thread():
-                nonlocal result
+    def __call__(self):
+        # Retry plugins must run a new test, not consume the first result again.
+        self.item.runtest = self.retry
+        try:
+            return self.task.result()
+        except BaseException as exc:
+            # Task.result() consumes the original CancelledError. Own it until
+            # pytest finishes reporting, just like any other test exception.
+            self.exception = exc
+            raise
+        finally:
+            self.task = None
+
+    def retry(self):
+        if hasattr(self.item, "_asyncio_cooperative_cached_functions"):
+            self.item._asyncio_cooperative_cached_functions.clear()
+        new_task = item_to_task(self.item)
+        result = None
+
+        def run_in_thread():
+            nonlocal result
+            try:
+                result = asyncio.run(new_task)
+            except Exception as exc:
+                result = exc
+
+        thread = threading.Thread(target=run_in_thread)
+        thread.start()
+        thread.join()
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    def close(self):
+        if self.exception is not None:
+            tb = self.exception.__traceback__
+            while tb is not None:
+                frame = tb.tb_frame
+                # Python 3.12 can keep a materialized f_locals dictionary after
+                # frame.clear(). Clear that dictionary after releasing the frame.
+                locals_snapshot = frame.f_locals
                 try:
-                    result = asyncio.run(new_task)
-                except Exception as e:
-                    result = e
-
-            thread = threading.Thread(target=run_in_thread)
-            thread.start()
-            thread.join()
-
-            if isinstance(result, Exception):
-                raise result  # type: ignore
-
-            return result
-
-        item.runtest = sync_wrapper
-
-        return result.result()
-
-    return outer
+                    frame.clear()
+                except RuntimeError:
+                    # Reporting can include the scheduler's still-active frame.
+                    pass
+                else:
+                    if frame.f_code.co_flags & inspect.CO_OPTIMIZED and isinstance(
+                        locals_snapshot, dict
+                    ):
+                        locals_snapshot.clear()
+                tb = tb.tb_next
+            self.exception = None
+        self.task = None
 
 
 async def run_tests(tasks, max_tasks: int, session, item_by_coro):
     flakes_to_retry = []
 
-    sidelined_tasks = tasks[max_tasks:]
-    tasks = tasks[:max_tasks]
+    # Transfer ownership so the caller cannot retain completed coroutines.
+    queued = deque(tasks)
+    tasks.clear()
+    pending = set()
+    deadlines = {}
 
     task_timeout = int(
         session.config.getoption("--asyncio-task-timeout")
         or session.config.getini("asyncio_task_timeout")
     )
 
-    completed = []
-    cancelled = []
-    while tasks:
-        # Schedule all the coroutines
-        for i in range(len(tasks)):
-            if asyncio.iscoroutine(tasks[i]):
-                tasks[i] = asyncio.create_task(tasks[i])
+    loop = asyncio.get_running_loop()
+    while queued or pending:
+        now = loop.time()
+        while queued and len(pending) < max_tasks:
+            task = asyncio.create_task(queued.popleft())
+            pending.add(task)
+            deadlines[task] = now + task_timeout
 
-        # Mark when the task was started
-        earliest_enqueue_time = time.time()
-        for task in tasks:
-            if isinstance(task, asyncio.Task):
-                item = item_by_coro[get_coro(task)]
-            else:
-                item = item_by_coro[task]
-            if not hasattr(item, "enqueue_time"):
-                item.enqueue_time = time.time()
-            earliest_enqueue_time = min(item.enqueue_time, earliest_enqueue_time)
+        # A cancelled task stays in the batch until its teardown finishes.
+        # Only tasks that can still time out need a deadline.
+        timeout = None
+        if deadlines:
+            timeout = max(0.0, min(deadlines.values()) - now)
 
-        time_to_wait = (time.time() - earliest_enqueue_time) - task_timeout
         done, pending = await asyncio.wait(
-            tasks,
-            return_when=asyncio.FIRST_COMPLETED,
-            timeout=min(30, int(time_to_wait)),
+            pending, return_when=asyncio.FIRST_COMPLETED, timeout=timeout
         )
 
-        # Cancel tasks that have taken too long
-        tasks = []
+        now = loop.time()
         for task in pending:
-            now = time.time()
-            item = item_by_coro[get_coro(task)]
-            if task not in cancelled and task_timeout < now - item.enqueue_time:
-                cancel_task(task, now, item)
-                cancelled.append(task)
-            tasks.append(task)
+            deadline = deadlines.get(task)
+            if deadline is not None and now >= deadline:
+                cancel_task(task, task_timeout + now - deadline)
+                del deadlines[task]
+        # The loop variable can otherwise retain a task from a previous batch.
+        task = None
 
         for result in done:
-            item = item_by_coro[get_coro(result)]
+            item = item_by_coro.pop(result.get_coro())
+            deadlines.pop(result, None)
 
             # Flakey tests will be run again if they failed
             # TODO: add retry count
@@ -227,28 +247,34 @@ async def run_tests(tasks, max_tasks: int, session, item_by_coro):
                     result.result()
                 except:
                     item._flakey = None
+                    if hasattr(item, "_asyncio_cooperative_cached_functions"):
+                        item._asyncio_cooperative_cached_functions.clear()
                     new_task = item_to_task(item)
                     flakes_to_retry.append(new_task)
                     item_by_coro[new_task] = item
                     continue
 
-            # We need to change .runtest to a synchronous function for pytest
-            # however, if it is called again by retry libraries we need to rerun
-            # the test instead of retuning the previous result
-            item.runtest = wrap_in_sync(item, result)
+            # Pytest reports the completed task synchronously. Retry plugins
+            # may call runtest again during the same protocol.
+            original_runtest = item.runtest
+            report_result = _TestResult(item, result)
+            item.runtest = report_result
+            try:
+                item.ihook.pytest_runtest_protocol(item=item, nextitem=None)
+            finally:
+                # Reports have rendered exceptions, and test_wrapper has run
+                # teardown. Release function-scoped values at this boundary.
+                item.runtest = original_runtest
+                if hasattr(item, "_asyncio_cooperative_cached_functions"):
+                    item._asyncio_cooperative_cached_functions.clear()
+                report_result.close()
 
-            item.ihook.pytest_runtest_protocol(item=item, nextitem=None)
-
-            # Hack: See rewrite comment below
-            # pytest_runttest_protocl will disable the rewrite assertion
-            # so we renable it here
+            # The runtest protocol disables assertion rewriting.
             activate_assert_rewrite(item)
 
-            completed.append(result)
-
-        if sidelined_tasks:
-            if len(tasks) < max_tasks:
-                tasks.append(sidelined_tasks.pop(0))
+        # Do not keep the last result batch alive while waiting for new work.
+        result = None
+        done.clear()
 
     return flakes_to_retry
 
