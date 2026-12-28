@@ -6,7 +6,6 @@ import pytest
 @pytest.mark.skipif(sys.version_info < (3, 9), reason="Requires Python 3.9+")
 def test_retry(testdir):
     # Use the pytest-retry plugin to retry the test
-    # This test is handy because it tests "wrap_in_sync" logic
 
     testdir.makeconftest("""""")
 
